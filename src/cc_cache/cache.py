@@ -30,17 +30,42 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import config
 from .models import CompileRequest
 
 logger = logging.getLogger("cc_cache")
+
+# Cache keys and recorded object digests are lowercase SHA-256 hex.
+_CACHE_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
+_DIGEST_RE = _CACHE_KEY_RE
+
+
+def is_cache_key(value: str) -> bool:
+    """True for the 64-char lowercase hex form used as a cache directory name."""
+    return bool(_CACHE_KEY_RE.match(value))
+
+
+def sha256_file(path: Path, chunk_size: int = 1 << 20) -> Tuple[int, str]:
+    """Return ``(size_bytes, sha256_hex)`` for a file, streaming it once."""
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            size += len(chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
 
 
 @dataclass
@@ -62,6 +87,34 @@ class BuildOutcome:
     diagnostics: Optional[str] = None
     gcc_command: List[str] = field(default_factory=list)
     effective: List[EffectiveHeader] = field(default_factory=list)
+    # Size/digest of the committed artifact, published together with the file
+    # in meta.json for freshly built entries. None for plain hits, which go
+    # through CompileCache.resolve_digest (and may trigger a shared backfill).
+    object_size: Optional[int] = None
+    object_sha256: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ArtifactDigest:
+    """Size and SHA-256 of one published ``firmware_target.o``."""
+
+    cache_key: str
+    object_size: int
+    object_sha256: str
+    source: str = "meta"          # "meta": read from the published record
+                                  # "backfilled": computed from the object body
+    persisted: bool = True        # False when the backfill computed the digest
+                                  # but failed to write it into meta.json
+    persist_error: Optional[str] = None
+
+
+@dataclass
+class EntryQueryResult:
+    """Outcome of a keyed ``/cache/entries`` lookup."""
+
+    entries: List[dict] = field(default_factory=list)
+    missing_keys: List[str] = field(default_factory=list)
+    errors: List[dict] = field(default_factory=list)
 
 
 class CompileCache:
@@ -70,6 +123,11 @@ class CompileCache:
         self._key_locks: Dict[str, asyncio.Lock] = {}
         self._locks_guard = asyncio.Lock()
         self._pool = asyncio.BoundedSemaphore(config.MAX_PARALLEL_BUILDS)
+        # Coalesced digest backfills: at most one body hash + meta write per
+        # key at a time within this single service process. Concurrent
+        # inventory queries and compile hits for the same old key await the
+        # same task and share its result.
+        self._digest_tasks: Dict[str, "asyncio.Task[ArtifactDigest]"] = {}
 
     # ------------------------------------------------------------------ #
     # Header merge + cache key
@@ -127,6 +185,217 @@ class CompileCache:
     def _artifact_paths(self, cache_key: str) -> Tuple[Path, Path]:
         entry = config.CACHE_ROOT / cache_key
         return entry / "firmware_target.o", entry / "meta.json"
+
+    # ------------------------------------------------------------------ #
+    # Published digests + coalesced old-volume backfill
+    # ------------------------------------------------------------------ #
+    def _read_meta_dict(self, cache_key: str) -> Optional[dict]:
+        _, meta_path = self._artifact_paths(cache_key)
+        try:
+            with open(meta_path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            # Missing or corrupt meta.json: treat the entry as undigested.
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _saved_digest(self, cache_key: str) -> Optional[ArtifactDigest]:
+        """Read the published size/digest from meta.json.
+
+        Only a small JSON file and a ``stat`` are touched: the object body is
+        never read once its digest has been published (and this remains true
+        after a process restart). A size mismatch means the record is out of
+        sync with the immutable artifact and triggers a backfill.
+        """
+        meta = self._read_meta_dict(cache_key)
+        if meta is None:
+            return None
+        sha = meta.get("object_sha256")
+        size = meta.get("object_size")
+        if not (isinstance(sha, str) and _DIGEST_RE.match(sha)):
+            return None
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            return None
+        obj_path = self.artifact_path(cache_key)
+        try:
+            if obj_path.stat().st_size != size:
+                return None
+        except OSError:
+            return None
+        return ArtifactDigest(cache_key, size, sha, source="meta")
+
+    async def resolve_digest(self, cache_key: str) -> ArtifactDigest:
+        """Return the artifact size/SHA-256, backfilling an old entry once.
+
+        A recorded digest is served straight from meta.json. Otherwise the
+        first caller starts one per-key backfill task; every concurrent
+        caller (inventory or compile hit) awaits that same task, so the
+        object body is hashed and the record written exactly once per
+        backfill round.
+        """
+        saved = self._saved_digest(cache_key)
+        if saved is not None:
+            return saved
+
+        task = self._digest_tasks.get(cache_key)
+        if task is None or task.done():
+            task = asyncio.create_task(self._backfill_digest(cache_key))
+            self._digest_tasks[cache_key] = task
+            task.add_done_callback(
+                lambda finished, key=cache_key: self._discard_digest_task(key, finished)
+            )
+        return await task
+
+    def _discard_digest_task(
+        self, cache_key: str, task: "asyncio.Task[ArtifactDigest]"
+    ) -> None:
+        if self._digest_tasks.get(cache_key) is task:
+            self._digest_tasks.pop(cache_key, None)
+
+    async def _backfill_digest(self, cache_key: str) -> ArtifactDigest:
+        # Hashing (and any test delay) runs in a worker thread so a slow
+        # backfill for one key never blocks the event loop or other keys.
+        return await asyncio.to_thread(self._backfill_digest_sync, cache_key)
+
+    def _backfill_digest_sync(self, cache_key: str) -> ArtifactDigest:
+        obj_path, _ = self._artifact_paths(cache_key)
+        if config.DIGEST_BACKFILL_DELAY > 0:
+            time.sleep(config.DIGEST_BACKFILL_DELAY)
+        size, sha = self._hash_object(obj_path)
+
+        persist_error: Optional[str] = None
+        try:
+            self._write_digest_meta(cache_key, size, sha)
+        except OSError as exc:
+            # The bytes were hashed successfully and the file is immutable;
+            # only the digest record could not be persisted. Return the
+            # digest together with the failure so callers can name the key,
+            # while the download endpoint keeps serving the object. No
+            # digest was saved, so the next query retries the backfill.
+            persist_error = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "digest backfill write failed key=%s: %s", cache_key, persist_error
+            )
+        return ArtifactDigest(
+            cache_key=cache_key,
+            object_size=size,
+            object_sha256=sha,
+            source="backfilled",
+            persisted=persist_error is None,
+            persist_error=persist_error,
+        )
+
+    def _hash_object(self, obj_path: Path) -> Tuple[int, str]:
+        # Seam for tests/spies; the streaming implementation lives in sha256_file.
+        return sha256_file(obj_path)
+
+    def _write_digest_meta(self, cache_key: str, size: int, sha: str) -> None:
+        """Merge the digest fields into meta.json via atomic temp+rename."""
+        _, meta_path = self._artifact_paths(cache_key)
+        meta = self._read_meta_dict(cache_key) or {}
+        meta["cache_key"] = cache_key
+        meta["object_size"] = size
+        meta["object_sha256"] = sha
+
+        entry_dir = meta_path.parent
+        fd, tmp_name = tempfile.mkstemp(prefix=".meta-", suffix=".tmp", dir=entry_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(meta, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, meta_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    async def list_entries(self) -> List[dict]:
+        """Full inventory in the historical order and record shape.
+
+        Traversing the root is inherent to listing *all* keys; recorded
+        digests are read from meta.json and only old entries are backfilled
+        (concurrently, with per-key coalescing).
+        """
+        children = sorted(config.CACHE_ROOT.iterdir())
+        candidate_keys = [
+            child.name
+            for child in children
+            if child.is_dir() and (child / "firmware_target.o").is_file()
+        ]
+        digests = await asyncio.gather(
+            *(self.resolve_digest(key) for key in candidate_keys)
+        )
+        return [
+            {
+                "cache_key": key,
+                "object_size": digest.object_size,
+                "object_sha256": digest.object_sha256,
+            }
+            for key, digest in zip(candidate_keys, digests)
+        ]
+
+    async def query_entries(self, keys: Sequence[str]) -> EntryQueryResult:
+        """Resolve size/SHA-256 for an explicit key set.
+
+        Only ``CACHE_ROOT/<key>`` paths are touched -- the cache directory is
+        never scanned. Missing objects are reported in ``missing_keys``;
+        per-key backfill/hash failures are reported in ``errors`` without
+        affecting the other keys.
+        """
+        unique: List[str] = []
+        seen = set()
+        for key in keys:
+            if key not in seen:
+                seen.add(key)
+                unique.append(key)
+
+        async def resolve_one(key: str) -> Tuple[str, Optional[ArtifactDigest]]:
+            if not self.artifact_path(key).is_file():
+                return "missing", None
+            return "ok", await self.resolve_digest(key)
+
+        outcomes = await asyncio.gather(
+            *(resolve_one(key) for key in unique), return_exceptions=True
+        )
+
+        result = EntryQueryResult()
+        for key, outcome in zip(unique, outcomes):
+            if isinstance(outcome, Exception):
+                result.errors.append(
+                    {
+                        "cache_key": key,
+                        "error": "digest_backfill_failed",
+                        "detail": f"{type(outcome).__name__}: {outcome}",
+                    }
+                )
+                continue
+            state, digest = outcome
+            if state == "missing":
+                result.missing_keys.append(key)
+                continue
+            assert digest is not None
+            result.entries.append(
+                {
+                    "cache_key": key,
+                    "object_size": digest.object_size,
+                    "object_sha256": digest.object_sha256,
+                }
+            )
+            if not digest.persisted:
+                result.errors.append(
+                    {
+                        "cache_key": key,
+                        "error": "digest_backfill_write_failed",
+                        "detail": digest.persist_error
+                        or "failed to persist the digest record",
+                    }
+                )
+        return result
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -259,7 +528,6 @@ class CompileCache:
 
             if config.BUILD_DELAY > 0:
                 # Test hook: widen the race window for concurrent requests.
-                import time
                 time.sleep(config.BUILD_DELAY)
 
             proc = subprocess.run(
@@ -286,11 +554,18 @@ class CompileCache:
             if staging.exists():
                 shutil.rmtree(staging)
             staging.mkdir(parents=True)
-            shutil.copyfile(obj_out, staging / "firmware_target.o")
+            staged_obj = staging / "firmware_target.o"
+            shutil.copyfile(obj_out, staged_obj)
+            # The digest is published together with the file: hash the exact
+            # staged bytes that the atomic rename will make the cache object,
+            # so compile receipts and inventory always match downloads.
+            object_size, object_sha256 = sha256_file(staged_obj)
             (staging / "meta.json").write_text(
                 json.dumps(
                     {
                         "cache_key": cache_key,
+                        "object_size": object_size,
+                        "object_sha256": object_sha256,
                         "gcc_command": gcc_cmd,
                         "effective_headers": [eh.as_record() for eh in effective],
                     },
@@ -314,6 +589,8 @@ class CompileCache:
                 object_path=obj_cache_path,
                 gcc_command=gcc_cmd,
                 effective=effective,
+                object_size=object_size,
+                object_sha256=object_sha256,
             )
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)

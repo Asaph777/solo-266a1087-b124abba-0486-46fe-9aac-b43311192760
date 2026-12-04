@@ -12,16 +12,20 @@ The script exercises every key behavior end to end:
   4. rejected header subset (float macro -> 422);
   5. GCC-level failure with diagnostics (invalid integer suffix -> 422),
      proving previously built artifacts survive;
-  6. download of the actual ELF object and symbol inspection.
+  6. download of the actual ELF object and symbol inspection;
+  7. keyed inventory of selected cache keys with missing-key reporting,
+     followed by the legacy full listing.
 """
 from __future__ import annotations
 
 import json
+import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
-BASE = "http://127.0.0.1:8000"
+BASE = os.environ.get("CC_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 
 
 def post(path: str, body: dict) -> tuple[int, dict]:
@@ -128,8 +132,22 @@ def main() -> int:
         fh.write(blob)
     print("saved ./firmware_target.o")
 
+    # Keyed inventory: ask only for the keys the CI pipeline cares about.
+    missing_key = "0" * 64
+    query = urllib.parse.urlencode([("keys", key1), ("keys", missing_key)])
+    st, raw, _ = get(f"/cache/entries?{query}")
+    keyed = json.loads(raw)
+    show("6a. keyed inventory (?keys=...)", st, keyed)
+    assert st == 200
+    assert [e["cache_key"] for e in keyed["entries"]] == [key1]
+    assert keyed["entries"][0]["object_sha256"] == j1["object_sha256"]
+    assert keyed["entries"][0]["object_size"] == j1["object_size"]
+    assert keyed["missing_keys"] == [missing_key]
+    assert keyed["errors"] == []
+
     st, entries, _ = get("/cache/entries")
-    show("6. cache listing", st, json.loads(entries))
+    show("6b. legacy full cache listing", st, json.loads(entries))
+    assert st == 200
     print("\nAll demo checks passed.")
     return 0
 

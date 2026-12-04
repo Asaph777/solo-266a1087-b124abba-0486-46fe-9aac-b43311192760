@@ -46,6 +46,10 @@ MAX_PARALLEL_BUILDS = _int("CC_MAX_PARALLEL_BUILDS", 4)
 # 0 (default) disables it.
 BUILD_DELAY = float(os.environ.get("CC_BUILD_DELAY", "0") or 0)
 
+# Artificial delay (seconds) inside a missing-digest backfill, used to widen
+# the coalescing window for inventory/compile concurrency tests.
+DIGEST_BACKFILL_DELAY = float(os.environ.get("CC_DIGEST_BACKFILL_DELAY", "0") or 0)
+
 
 def ensure_dirs() -> None:
     CACHE_ROOT.mkdir(parents=True, exist_ok=True)
